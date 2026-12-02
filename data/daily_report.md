@@ -1,6 +1,6 @@
 # AstroQuant 3D Daily Compute Report
 
-- Generated at: `2026-12-01T14:00:14+00:00`
+- Generated at: `2026-12-02T14:51:40+00:00`
 - Total satellites: **14439**
 - Collision events: **0**
 - High risk events (<5km): **11**
@@ -8,10 +8,10 @@
 
 ## Satellite Categories
 
-- 空间站与特殊兴趣: **797**
+- 空间站与特殊兴趣: **798**
 - 其他: **125**
 - 导航卫星: **201**
 - 气象与地球资源: **490**
 - 通信卫星: **882**
-- 科学卫星: **92**
+- 科学卫星: **91**
 - 大型星座: **11852**
