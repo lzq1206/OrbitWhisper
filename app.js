@@ -58,12 +58,18 @@ function calcPosition(state, time, result) {
     if (!state.satrec) {
       state.satrec = satellite.twoline2satrec(o.line1, o.line2);
     }
+    // Reuse recent positions for the background catalog only.
+    const tracked = viewer.trackedEntity === entityMap[String(o.asset_id).toLowerCase()];
+    if (!tracked && selectedOrbit !== o && state.lastTime &&
+        Math.abs(Cesium.JulianDate.secondsDifference(time, state.lastTime)) < 0.5) {
+      return Cesium.Cartesian3.clone(state.lastPosition, result);
+    }
     const jsDate = Cesium.JulianDate.toDate(time);
     const positionAndVelocity = satellite.propagate(state.satrec, jsDate);
     
-    // If propagation fails, fallback to original point
+    // Suppress invalid positions instead of inventing coordinates.
     if (!positionAndVelocity.position) {
-      return Cesium.Cartesian3.fromDegrees(Number(o.lng || 0), Number(o.lat || 0), safeAltM(o.alt), Cesium.Ellipsoid.WGS84, result);
+      return undefined;
     }
     
     // Convert to Geodetic
@@ -78,9 +84,11 @@ function calcPosition(state, time, result) {
     o.lat = lat;
     o.alt = gd.height;
     
-    return Cesium.Cartesian3.fromDegrees(lng, lat, altM, Cesium.Ellipsoid.WGS84, result);
+    state.lastTime = Cesium.JulianDate.clone(time, state.lastTime);
+    state.lastPosition = Cesium.Cartesian3.fromDegrees(lng, lat, altM, Cesium.Ellipsoid.WGS84, state.lastPosition);
+    return Cesium.Cartesian3.clone(state.lastPosition, result);
   } catch(e) {
-    return Cesium.Cartesian3.fromDegrees(Number(o.lng || 0), Number(o.lat || 0), safeAltM(o.alt), Cesium.Ellipsoid.WGS84, result);
+    return undefined;
   }
 }
 
@@ -307,9 +315,7 @@ function applyFilters() {
   let visibleTotal = 0;
 
   allOrbits.forEach(orbit => {
-    const key = String(orbit.norad_id || orbit.asset_id).toLowerCase();
-    const entity = entityMap[key];
-    if (!entity) return;
+    const key = String(orbit.asset_id).toLowerCase();
 
     const cat = orbit.category || "其他";
     const grp = orbit.group || "其它/末知";
@@ -320,9 +326,10 @@ function applyFilters() {
     let shouldShow = visibleCategories.has(cat) && visibleGroups.has(grp);
     
     if (showPrcOnly && !isPrc) shouldShow = false;
-    if (showHighRiskOnly && !isHighRisk) shouldShow = false;
+    if (showHighRiskOnly) shouldShow = isHighRisk && (!showPrcOnly || isPrc);
 
-    entity.show = shouldShow;
+    if (shouldShow && !entityMap[key]) addSatelliteEntity(orbit);
+    if (entityMap[key]) entityMap[key].show = shouldShow;
     if (shouldShow) visibleTotal++;
   });
 
@@ -428,7 +435,29 @@ function addSatelliteEntity(orbit) {
 }
 
 // ── Detail panel ──
+const pricingRequests = new Map();
+let selectedOrbit;
 function showDetailPanel(orbit) {
+  selectedOrbit = orbit;
+  const bucket = [...String(orbit.asset_id)].reduce((n, c) => n + c.codePointAt(0), 0) % 16;
+  if (!pricingRequests.has(bucket)) {
+    const request = fetch(`./data/pricing/${bucket}.json`, {cache: "no-cache"}).then(r => r.json()).then(data => {
+      if (data.generated_at !== window.__orbitwhisperReport.generated_at) throw Error("版本不一致");
+      for (const [id, values] of Object.entries(data.details)) {
+        const item = orbitMap[id.toLowerCase()];
+        if (item) Object.assign(item, values);
+      }
+      for (const p of data.asset_pricing) pricingMap[String(p.asset_id)] = p;
+      if (selectedOrbit) showDetailPanel(selectedOrbit);
+    }).catch(() => {
+      pricingRequests.delete(bucket);
+      document.getElementById("statusText").textContent = "定价情景加载失败";
+    });
+    pricingRequests.set(bucket, request);
+  }
+  const state = orbitStateMap[String(orbit.asset_id).toLowerCase()];
+  if (state && orbit.line1) calcPosition(state, viewer.clock.currentTime);
+
   const panel = document.getElementById("detailPanel");
   if (!panel) return;
   
@@ -461,9 +490,9 @@ function showDetailPanel(orbit) {
       pricingSection.classList.remove("hidden");
       actuarialBody.innerHTML = `
         <div class="detail-row"><span class="label">轨道风险</span><span class="value">${Number(orbit.orbit_risk).toFixed(8)}</span></div>
-        <div class="detail-row"><span class="label">规避后碰撞率</span><span class="value">${Number(orbit.pc_after).toFixed(8)}</span></div>
+        <div class="detail-row"><span class="label">模型残余风险</span><span class="value">${Number(orbit.pc_after).toFixed(8)}</span></div>
         <div class="detail-row"><span class="label">动态赔付强度</span><span class="value">${Number(orbit.claim_int).toFixed(6)}</span></div>
-        <div class="detail-row"><span class="label">商业费率</span><span class="value warn-text">${Number(orbit.premium_rate).toFixed(4)} %</span></div>
+        <div class="detail-row"><span class="label">情景费率</span><span class="value warn-text">${Number(orbit.premium_rate).toFixed(4)} %</span></div>
         <div class="detail-row"><span class="label">当期准备金</span><span class="value">$${Math.round(orbit.reserve).toLocaleString()}</span></div>
       `;
   } else {
@@ -481,6 +510,7 @@ function showDetailPanel(orbit) {
 }
 
 function hideDetailPanel() {
+  selectedOrbit = null;
     const panel = document.getElementById("detailPanel");
     const toggle = document.getElementById("detailToggle");
     if (panel) panel.classList.add("hidden");
@@ -521,6 +551,7 @@ function searchSatellites(keyword) {
       }
 
       const key = String(orbit.asset_id || "").toLowerCase();
+      if (!entityMap[key]) addSatelliteEntity(orbit);
       const entity = entityMap[key];
       if (entity) {
         entity.show = true;
@@ -538,10 +569,25 @@ function searchSatellites(keyword) {
 
 // ── Bootstrap ──
 (async function bootstrap() {
+  if (!window.Cesium) {
+    document.getElementById("bottomStatus").textContent = "Cesium 加载失败";
+    return;
+  }
+  viewer = new Cesium.Viewer("cesiumContainer", {
+    animation: false, timeline: false, geocoder: false, homeButton: false,
+    sceneModePicker: false, baseLayerPicker: false, navigationHelpButton: false,
+    fullscreenButton: false, infoBox: false, shouldAnimate: true,
+    baseLayer: new Cesium.ImageryLayer(new Cesium.UrlTemplateImageryProvider({
+      url: "./earth/{x}.jpg", maximumLevel: 0,
+      tilingScheme: new Cesium.GeographicTilingScheme(), credit: "Natural Earth"
+    })),
+  });
+  window.__orbitwhisperViewer = viewer;
+  viewer.camera.setView({destination: Cesium.Cartesian3.fromDegrees(110, 30, 20000000)});
   // Load report
   let report;
   try {
-    report = await fetch("./data/daily_report.json", { cache: "no-store" }).then(r => {
+    report = await fetch("./data/catalog.json", { cache: "no-cache" }).then(r => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.json();
     });
@@ -553,15 +599,30 @@ function searchSatellites(keyword) {
   window.__orbitwhisperReport = report;
   allOrbits = report.orbits || [];
 
-  const hudData = report.hud_data || {};
-  const catStats = hudData.category_stats || {};
-  const totalSats = allOrbits.length;
-
-  // Stats
-  document.getElementById("totalCount").textContent = totalSats.toLocaleString();
-  document.getElementById("updateTime").textContent = (report.generated_at || "").replace("T", " ").substring(0, 19);
-  document.getElementById("highRiskCount").textContent = `${report.high_risk_events ? report.high_risk_events.length : 0} 起`;
-  document.getElementById("bottomStatus").textContent = `数据来源: CelesTrak | ${report.generated_at || ""}`;
+  const coverage = report.screening;
+  const status = document.getElementById("bottomStatus");
+  document.getElementById("totalCount").textContent = allOrbits.length.toLocaleString();
+  document.getElementById("updateTime").textContent = report.generated_at.slice(0,19).replace("T"," ");
+  function refreshCoverage() {
+    const now = Date.now();
+    const active = coverage?.targets.length && coverage.checked > 1 && Date.parse(coverage.end_utc) > now;
+    const events = active ? report.high_risk_events.filter(e => Date.parse(e.tca_utc) > now) : [];
+    const ids = new Set(events.flatMap(e => [e.asset_id, e.counterpart_id]));
+    report.upcoming = events;
+    for (const o of allOrbits) {
+      o.norad_id ??= o.asset_id;
+      o.is_high_risk = ids.has(o.asset_id);
+      orbitMap[String(o.asset_id).toLowerCase()] = o;
+    }
+    document.getElementById("highRiskCount").textContent = active ? events.length + " 起" : "不可用";
+    status.textContent = !coverage ? "模拟数据 · 不用于决策" :
+      !coverage.targets.length || coverage.checked < 2 ? "筛查覆盖不足" :
+      !active ? "筛查报告已过期" : "CelesTrak · SGP4 预报 · 无协方差，Pc 未知";
+    if (showHighRiskOnly) applyFilters();
+    if (!document.getElementById("conjunctionPanel").classList.contains("hidden")) renderConjunctionList();
+  }
+  refreshCoverage();
+  setInterval(refreshCoverage, 30000);
 
   // Filter actions
   document.getElementById("prcOnlyToggle").addEventListener("change", e => {
@@ -575,7 +636,7 @@ function searchSatellites(keyword) {
   });
 
   // Build UI
-  buildCategoryFilters(catStats);
+  buildCategoryFilters();
 
   // Buttons
   document.getElementById("selectAllBtn").addEventListener("click", () => setAllCategories(true));
@@ -614,9 +675,22 @@ function searchSatellites(keyword) {
   const tleInput = document.getElementById("tleFileInput");
   if (tleBtn && tleInput) {
     tleBtn.addEventListener("click", () => tleInput.click());
-    // Simulate TLE processing
-    tleInput.addEventListener("change", () => {
-      document.getElementById("statusText").textContent = "TLE 解析完成 (离线模式)";
+
+    tleInput.addEventListener("change", async () => {
+      const status = document.getElementById("statusText");
+      try {
+        const lines = (await tleInput.files[0].text()).split(/\r?\n/).filter(l => /^[12] /.test(l));
+        if (!lines.length || lines.length % 2) throw Error();
+        for (let i = 0; i < lines.length; i += 2) {
+          const a = lines[i], b = lines[i+1];
+          if (!a.startsWith("1 ") || !b.startsWith("2 ") || a.slice(2,7) !== b.slice(2,7)) throw Error();
+          const pv = satellite.propagate(satellite.twoline2satrec(a,b), new Date());
+          if (!pv.position || !Object.values(pv.position).every(Number.isFinite)) throw Error();
+        }
+        status.textContent = `${lines.length/2} 组 TLE 可传播，仅本地检查，未加入筛查`;
+      } catch {
+        status.textContent = "TLE 无效或无法传播";
+      }
       tleInput.value = "";
     });
   }
@@ -640,31 +714,6 @@ function searchSatellites(keyword) {
 
   // Detail close
   document.getElementById("detailClose").addEventListener("click", hideDetailPanel);
-
-  // ── Cesium setup ──
-  if (!window.Cesium) {
-    document.getElementById("bottomStatus").textContent = "Cesium 加载失败";
-    return;
-  }
-
-  const fallbackToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJqdGkiOiIzY2ZlZjYxZi1kOGM1LTRhN2MtOGRhNi1mMDBkMWEwNjZlYTkiLCJpZCI6NDA4NzUzLCJpYXQiOjE3NzQ0MDkwMTl9.StFh8-TIWbpATRQHRmTiHtxHGeRWFSc6SNsUcESHmhc";
-  Cesium.Ion.defaultAccessToken = window.CESIUM_ACCESS_TOKEN || fallbackToken;
-
-  viewer = new Cesium.Viewer("cesiumContainer", {
-    animation: false,
-    timeline: false,
-    geocoder: false,
-    homeButton: false,
-    sceneModePicker: false,
-    baseLayerPicker: false,
-    navigationHelpButton: false,
-    fullscreenButton: false,
-    infoBox: false,
-    selectionIndicator: true,
-    terrain: Cesium.Terrain.fromWorldTerrain(),
-  });
-
-  window.__orbitwhisperViewer = viewer;
 
   // ── Click to select satellite (Restored & Enhanced native selection) ──
   viewer.selectedEntityChanged.addEventListener(entity => {
@@ -733,67 +782,13 @@ function searchSatellites(keyword) {
     window._lastChart = chart;
   };
 
-  // ── Add all satellites ──
-  console.time("addSatellites");
-  allOrbits.forEach(orbit => {
-    const key = String(orbit.asset_id || "").toLowerCase();
-    orbitMap[key] = orbit;
-    addSatelliteEntity(orbit);
-  });
-  
-  const prcToggle = document.getElementById("prcOnlyToggle");
-  if(prcToggle) {
-    prcToggle.addEventListener("change", applyFilters);
-  }
-  
-  applyFilters();
-  buildCategoryFilters(); 
-  console.timeEnd("addSatellites");
-
-  // ── Render collision math high risk events ──
-  if (Array.isArray(report.high_risk_events)) {
-    report.high_risk_events.forEach((evt, idx) => {
-      const lon = 90 + idx * 15;
-      const lat = -5 + idx * 12;
-      viewer.entities.add({
-        name: `${evt.asset_id} risk`,
-        position: Cesium.Cartesian3.fromDegrees(lon, lat, 500000),
-        properties: new Cesium.PropertyBag({
-            asset_id: evt.asset_id,
-            is_risk_marker: true
-        }),
-        ellipsoid: {
-          radii: new Cesium.Cartesian3(12000, 12000, 12000),
-          material: Cesium.Color.RED.withAlpha(0.6),
-        },
-        label: {
-          text: `🚨 TCA ${evt.tca_utc}\nMiss: ${evt.miss_distance_km} km\nPoC: ${Number(evt.poc).toExponential(2)}`,
-          font: "11px Inter, monospace",
-          fillColor: Cesium.Color.RED,
-        },
-      });
-    });
-  }
-
-  // Populate pricing map
-  if (Array.isArray(report.asset_pricing)) {
-    report.asset_pricing.forEach(p => {
-      pricingMap[String(p.asset_id)] = p;
-    });
-  }
-
-  // Set up chart close button
-  document.getElementById("chartClose").addEventListener("click", () => {
-    document.getElementById("chartPanel").classList.add("hidden");
-  });
-
-  // Apply initial filter (show only default categories)
   applyFilters();
 
   // Focus satellite (exposed for API use)
   window.focusSatellite = function(keyword) {
     const key = String(keyword || "").trim().toLowerCase();
     if (!key) return false;
+    if (!entityMap[key] && orbitMap[key]) addSatelliteEntity(orbitMap[key]);
     const entity = entityMap[key];
     if (entity) {
       entity.show = true;
@@ -806,21 +801,18 @@ function searchSatellites(keyword) {
     return false;
   };
 
-  // Initial camera
-  viewer.camera.flyTo({
-    destination: Cesium.Cartesian3.fromDegrees(110, 30, 20000000),
-    duration: 0,
-  });
-
   // ── Auto refresh ──
-  setInterval(async () => {
+  async function checkForReportUpdate(options = {}) {
     try {
-      const latest = await fetch(`./data/daily_report.json?t=${Date.now()}`, { cache: "no-store" }).then(r => r.ok ? r.json() : null);
-      if (latest && latest.generated_at !== report.generated_at) {
+      const latest = await fetch(`./data/version.json`, { cache: "no-store" }).then(r => r.ok ? r.json() : null);
+      if (latest && Date.parse(latest.generated_at) > Date.parse(report.generated_at)) {
+        if (options.dryRun) return true;
         window.location.reload();
       }
     } catch (_) {}
-  }, 120000);
+  }
+  window.__orbitwhisperCheckForReportUpdate = checkForReportUpdate;
+  setInterval(checkForReportUpdate, 120000);
 
 })();
 function initPanelToggles() {
@@ -848,9 +840,12 @@ function renderConjunctionList() {
     panel.classList.remove("hidden");
     list.innerHTML = "";
 
-    const events = window.__orbitwhisperReport.high_risk_events || [];
+    const { upcoming: events, screening: c } = window.__orbitwhisperReport;
+    const summary = document.createElement("p");
+    summary.textContent = c ? `保护目标 ${c.targets.join(", ") || "不可用"} · 已检查 ${c.checked} · 排除 ${c.excluded} · 精化失败 ${c.refinement_errors} · ≤${c.limit_km} km · 截止 ${c.end_utc.slice(0,19)} UTC。缺少协方差和尺寸，无法计算 Pc。仅供初筛。` : "模拟数据";
+    list.appendChild(summary);
     if (events.length === 0) {
-        list.innerHTML = "<div style='padding:20px; text-align:center;'>当前无高危载荷交会事件</div>";
+        if (c?.targets.length && c.checked > 1 && Date.parse(c.end_utc) > Date.now()) list.append("覆盖范围内暂无后续候选");
         return;
     }
 
@@ -872,23 +867,18 @@ function renderConjunctionList() {
             </div>
             <div>
                 <span class="conj-label">TCA</span>
-                <span class="conj-val">${evt.tca_utc.substring(11, 19)}</span>
+                <span class="conj-val">${evt.tca_utc.slice(0,19).replace("T"," ") + " UTC"}</span>
             </div>
             <div>
                 <span class="conj-label">距离</span>
                 <span class="conj-val" style="color:#ff4466">${(evt.miss_distance_km * 1000).toFixed(0)}m</span>
             </div>
-            <div class="conj-btn">追踪定位 ▶</div>
+            <div>相对速度 ${evt.relative_speed_km_s.toFixed(2)} km/s</div>
+            <div class="conj-btn">追踪目标 1 ▶</div>
         `;
         
         item.onclick = () => {
-            const key = String(evt.asset_id).toLowerCase();
-            const entity = entityMap[key];
-            if (entity) {
-                viewer.trackedEntity = entity;
-                viewer.flyTo(entity, { duration: 1.5 });
-                showDetailPanel(orbitMap[key]);
-            }
+            window.focusSatellite(evt.asset_id);
             panel.classList.add("hidden");
         };
         list.appendChild(item);

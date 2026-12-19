@@ -279,3 +279,23 @@ def _reset_state_for_tests(db_path: Path | None = None) -> None:
     if db_path is not None:
         DB_PATH = db_path
     _ensure_db()
+
+
+class EncounterPlane(BaseModel):
+    """Inputs at TCA in the same orthonormal plane normal to relative velocity."""
+
+    miss_m: tuple[float, float]
+    covariance_m2: tuple[tuple[float, float], tuple[float, float]]
+    combined_radius_m: float = Field(gt=0, allow_inf_nan=False)
+
+
+@app.post("/api/encounter/pc")
+def encounter_probability(payload: EncounterPlane) -> dict[str, Any]:
+    """Conditional 2D Gaussian Pc for a short linear encounter, given relative covariance."""
+    from src.engine.encounter import plane_pc
+
+    try:
+        pc = plane_pc(payload.miss_m, payload.covariance_m2, payload.combined_radius_m)
+    except (ValueError, ArithmeticError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"pc": pc, "method": "2D Gaussian disk", "status": "below_resolution" if pc is None else "ok"}

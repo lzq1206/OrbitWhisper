@@ -10,6 +10,8 @@ import sys
 if __package__ is None or __package__ == "":
     sys.path.append(str(Path(__file__).resolve().parents[2]))
 
+from src.engine.screening import screen
+from src.engine.web_report import publish
 from src.engine.data_pipeline import build_daily_dataset
 import numpy as np
 
@@ -48,7 +50,7 @@ CATEGORY_COLORS = {
 
 
 def _build_satellite_payload_real(dataset):
-    """Build payload from real CelesTrak satellite data (no collision calc for large sets)."""
+    """Build payload from real CelesTrak satellite data."""
     satellites = []
     orbits = []
     high_risk_events = []
@@ -61,25 +63,6 @@ def _build_satellite_payload_real(dataset):
     prc_ids = set()
     orbit_dyn_lam = None
     epi_norm = None
-    # Load real-world conjunction data if available
-    conj_path = Path(__file__).parents[2] / "data" / "detected_conjunctions.json"
-    risk_ids = set()
-    risk_map = {}
-    if conj_path.exists():
-        try:
-            with conj_path.open("r", encoding="utf-8") as f:
-                c_data = json.load(f)
-                for c in c_data:
-                    id1, id2 = int(c["id1"]), int(c["id2"])
-                    risk_ids.add(id1)
-                    risk_ids.add(id2)
-                    if id1 not in risk_map: risk_map[id1] = []
-                    if id2 not in risk_map: risk_map[id2] = []
-                    risk_map[id1].append(c)
-                    risk_map[id2].append(c)
-        except Exception as e:
-            print(f"Error loading conjunction data: {e}")
-
     prc_ids = set()
     if INSURANCE_ENABLED:
         import requests
@@ -133,21 +116,7 @@ def _build_satellite_payload_real(dataset):
         color = CATEGORY_COLORS.get(sat.category, "#00ffcc")
         alt_display = sat.alt  # Already in km from CelesTrak TLE data
 
-        is_high_risk = sat.norad_id in risk_ids
-        if is_high_risk:
-            high_risk_count += 1
-            # Add to high_risk_events (avoid duplicates by only adding when we are id1 or if id2 is not in dataset)
-            for c in risk_map.get(sat.norad_id, []):
-                # Using a simple heuristic to only add the event once: if we are the smaller ID
-                if sat.norad_id == min(c["id1"], c["id2"]):
-                    high_risk_events.append({
-                        "asset_id": str(c["id1"]),
-                        "counterpart_id": str(c["id2"]),
-                        "tca_utc": c["tca"],
-                        "miss_distance_km": c["dist"],
-                        "poc": 1e-4 # SOCRATES threshold usually
-                    })
-
+        is_high_risk = False
         satellites.append({
             "id": sat_id,
             "name": sat.name,
@@ -422,11 +391,19 @@ def run_engine(output_path: Path | None = None) -> Path:
         satellites_path=satellites_path,
     )
 
+    screening = None
     if dataset.use_real_data:
         print(f"Using real satellite data: {len(dataset.satellites)} satellites from CelesTrak")
         satellites, high_risk_count, orbits, high_risk_events, asset_pricing, category_stats = (
             _build_satellite_payload_real(dataset)
         )
+        high_risk_events, screening = screen(orbits, dataset.generated_at)
+        ids = {event[k] for event in high_risk_events for k in ("asset_id", "counterpart_id")}
+        high_risk_count = len(ids)
+        for item in satellites + orbits:
+            item["is_high_risk"] = str(item["norad_id"]) in ids
+            if item["is_high_risk"] and "color" in item:
+                item.update(color="#ff0044", radius=0.8)
     else:
         print("No real satellite data found, using simulated data")
         from src.engine.actuarial_model import compute_asset_pricing
@@ -439,12 +416,13 @@ def run_engine(output_path: Path | None = None) -> Path:
     if dataset.weather["is_geomagnetic_storm"] >= 1:
         status_text = "地磁暴警报：所有低轨资产阻力飙升"
     elif dataset.use_real_data:
-        status_text = f"实时监控中 | {len(satellites)} 颗卫星在轨"
+        status_text = f"轨道目录 | {len(satellites)} 颗卫星在轨"
 
     report = {
         "generated_at": dataset.generated_at,
         "hud_data": {
             "status": status_text,
+            "screening": screening,
             "high_risk_count": high_risk_count,
             "total_premium_var": _premium_var([s["suggested_premium"] for s in satellites]),
             "update_time": dataset.generated_at,
@@ -459,6 +437,7 @@ def run_engine(output_path: Path | None = None) -> Path:
 
     final_path.parent.mkdir(parents=True, exist_ok=True)
     final_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    publish(report, final_path.parent)
     return final_path
 
 

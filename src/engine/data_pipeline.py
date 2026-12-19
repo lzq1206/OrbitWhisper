@@ -182,7 +182,7 @@ def build_daily_dataset(
     real_satellites: list[SatelliteRecord] = []
     if satellites_path is not None:
         real_satellites = _load_real_satellites(satellites_path)
-    if not real_satellites:
+    if satellites_path is None:
         # Auto-detect satellites.json in data/ dir
         auto_path = Path("data/satellites.json")
         if auto_path.exists():

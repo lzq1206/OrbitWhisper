@@ -26,6 +26,14 @@ class TestOpticalApi(unittest.TestCase):
         img.save(buf, format="PNG")
         return buf.getvalue()
 
+    def test_encounter_pc(self):
+        request = dict(miss_m=[0, 0], covariance_m2=[[100, 0], [0, 100]], combined_radius_m=5)
+        response = self.client.post("/api/encounter/pc", json=request)
+        self.assertEqual(response.status_code, 200)
+        self.assertAlmostEqual(response.json()["pc"], 0.1175030974154)
+        request["covariance_m2"] = [[1, 2], [2, 1]]
+        self.assertEqual(self.client.post("/api/encounter/pc", json=request).status_code, 422)
+
     def test_upload_tle_and_search(self):
         tle_text = (
             "ISS\n"
